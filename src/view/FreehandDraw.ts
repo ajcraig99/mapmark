@@ -17,6 +17,7 @@ export class FreehandHandler {
 	private latlngs: LatLng[] = [];
 	private active = false;
 	private origDragging = true;
+	private origScrollWheelZoom = true;
 
 	constructor(map: L.Map, opts: FreehandHandlerOptions) {
 		this.map = map;
@@ -26,11 +27,16 @@ export class FreehandHandler {
 	enable() {
 		this.active = false;
 		this.origDragging = this.map.dragging.enabled();
+		// Re-projecting the stroke's stored *screen* points on mouseup assumes the
+		// map transform hasn't changed mid-stroke. Dragging is already suppressed;
+		// scroll-wheel zoom isn't, so disable it too or the shape lands wrong.
+		this.origScrollWheelZoom = this.map.scrollWheelZoom.enabled();
+		this.map.scrollWheelZoom.disable();
 		this.map.getContainer().addClass("mapmark-crosshair");
 		this.map.on("mousedown", this.onDown, this);
 		this.map.on("mousemove", this.onMove, this);
 		this.map.on("mouseup", this.onUp, this);
-		document.addEventListener("keydown", this.onKey);
+		this.map.getContainer().addEventListener("keydown", this.onKey);
 	}
 
 	disable() {
@@ -38,13 +44,15 @@ export class FreehandHandler {
 		this.map.off("mousedown", this.onDown, this);
 		this.map.off("mousemove", this.onMove, this);
 		this.map.off("mouseup", this.onUp, this);
-		document.removeEventListener("keydown", this.onKey);
+		this.map.getContainer().removeEventListener("keydown", this.onKey);
 		if (this.polyline) {
 			this.polyline.remove();
 			this.polyline = null;
 		}
 		if (!this.origDragging) this.map.dragging.disable();
 		else this.map.dragging.enable();
+		if (this.origScrollWheelZoom) this.map.scrollWheelZoom.enable();
+		else this.map.scrollWheelZoom.disable();
 		this.active = false;
 		this.screenPoints = [];
 		this.latlngs = [];

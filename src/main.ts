@@ -22,18 +22,18 @@ import {
 	type MapMarkSettings,
 } from "./types";
 import { MapMarkSettingTab } from "./settings";
-import { ensureMapDataStub, readMapData } from "./data/MapData";
+import { ensureMapDataStub, readMapData, mapFingerprint } from "./data/MapData";
 import { MapView } from "./view/MapView";
 import { SnapshotView } from "./view/SnapshotView";
 
 export default class MapMarkPlugin extends Plugin {
 	settings!: MapMarkSettings;
 	private liveViews = new Map<string, Set<MapRenderChild>>();
-	private styleEl: HTMLStyleElement | null = null;
+	private styleEls = new Map<Document, HTMLStyleElement>();
 
 	async onload() {
 		await this.loadSettings();
-		this.injectLeafletCss();
+		this.ensureLeafletCss(document);
 		patchLeafletDefaultIcon();
 		this.addSettingTab(new MapMarkSettingTab(this.app, this));
 
@@ -66,6 +66,12 @@ export default class MapMarkPlugin extends Plugin {
 		// (destructive) create button.
 		this.registerEvent(this.app.vault.on("modify", (file) => this.onVaultChange(file)));
 		this.registerEvent(this.app.vault.on("create", (file) => this.onVaultChange(file)));
+		// Delete: tear an open map down to the missing-file UI and drop its pending
+		// save so the next autosave doesn't silently resurrect the deleted file.
+		this.registerEvent(this.app.vault.on("delete", (file) => this.onVaultDelete(file)));
+		// Rename: re-key liveViews and re-point the view at the new path so it keeps
+		// writing to the moved file instead of recreating one at the old path.
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.onVaultRename(file, oldPath)));
 	}
 
 	onunload() {
@@ -73,10 +79,8 @@ export default class MapMarkPlugin extends Plugin {
 			for (const child of set) child.unload();
 		}
 		this.liveViews.clear();
-		if (this.styleEl) {
-			this.styleEl.remove();
-			this.styleEl = null;
-		}
+		for (const style of this.styleEls.values()) style.remove();
+		this.styleEls.clear();
 	}
 
 	async loadSettings() {
@@ -87,15 +91,20 @@ export default class MapMarkPlugin extends Plugin {
 		await this.saveData(this.settings);
 	}
 
-	private injectLeafletCss() {
-		const style = document.createElement("style");
+	// Leaflet's CSS must live in the same document as the map container. A map
+	// rendered in an Obsidian pop-out window has its own `document`, so injecting
+	// only into the main window left pop-out maps with broken pane/tile layout.
+	private ensureLeafletCss(doc: Document) {
+		if (this.styleEls.has(doc)) return;
+		const style = doc.createElement("style");
 		style.setAttribute("data-mapmark", "leaflet");
 		style.textContent = leafletCss as unknown as string;
-		document.head.appendChild(style);
-		this.styleEl = style;
+		doc.head.appendChild(style);
+		this.styleEls.set(doc, style);
 	}
 
 	private renderCodeBlock(source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) {
+		this.ensureLeafletCss(el.ownerDocument);
 		const opts = parseOptions(source);
 		if (!opts.source) {
 			el.createDiv({ cls: "mapmark-error", text: "MapMark: 'source' is required (path to sidecar JSON)." });
@@ -141,6 +150,28 @@ export default class MapMarkPlugin extends Plugin {
 			void child.refresh();
 		}
 	}
+
+	private onVaultDelete(file: TAbstractFile) {
+		if (!(file instanceof TFile)) return;
+		const set = this.liveViews.get(file.path);
+		if (!set) return;
+		// Copy: refresh tears the view down, which mutates the set indirectly.
+		for (const child of [...set]) void child.handleSourceDeleted();
+	}
+
+	private onVaultRename(file: TAbstractFile, oldPath: string) {
+		if (!(file instanceof TFile)) return;
+		const set = this.liveViews.get(oldPath);
+		if (!set) return;
+		this.liveViews.delete(oldPath);
+		const dest = this.liveViews.get(file.path) ?? new Set<MapRenderChild>();
+		for (const child of set) {
+			child.options.source = file.path;
+			dest.add(child);
+		}
+		this.liveViews.set(file.path, dest);
+		for (const child of [...dest]) void child.refresh(true);
+	}
 }
 
 export class MapRenderChild extends MarkdownRenderChild {
@@ -165,14 +196,29 @@ export class MapRenderChild extends MarkdownRenderChild {
 	}
 
 	onunload(): void {
-		this.mapView?.destroy();
+		// User-initiated teardown (closing the note, switching tabs, toggling
+		// reading/live-preview). Flush — not cancel — any pending debounced save,
+		// otherwise an edit made within the debounce window is silently lost.
+		this.mapView?.destroy(/* flushPending */ true);
 		this.snapshotView?.destroy();
 		this.mapView = null;
 		this.snapshotView = null;
 		this.plugin.unregisterLiveView(this);
 	}
 
+	/** A delete event removed our source file: drop pending edits and show the
+	 *  missing-file UI without resurrecting the file via an autosave. */
+	async handleSourceDeleted() {
+		this.mapView?.cancelPendingSave();
+		await this.refresh(true);
+	}
+
 	async refresh(force = false) {
+		// Persist any pending local edit before reconciling with disk. If nothing
+		// is pending this is a no-op; if a concurrent pane or external edit
+		// triggered this refresh while we held unsaved changes, last-writer-wins
+		// (our edit) beats silently dropping it (see the old cancel-on-refresh).
+		await this.mapView?.flushPendingSave();
 		if (!this.sourceResolved) {
 			this.sourceResolved = true;
 			if (!this.options.source.includes("/")) {
@@ -205,7 +251,7 @@ export class MapRenderChild extends MarkdownRenderChild {
 			return;
 		}
 		const data = result.data;
-		const serialized = JSON.stringify(data);
+		const serialized = mapFingerprint(data);
 		const modeMatches = data.snapshotPath ? !!this.snapshotView : !!this.mapView;
 		if (!force && modeMatches && serialized === this.lastSerialized) return;
 		this.lastSerialized = serialized;
@@ -274,11 +320,13 @@ export class MapRenderChild extends MarkdownRenderChild {
 			try {
 				await ensureMapDataStub(this.plugin.app, path);
 				new Notice("MapMark: created map sidecar");
-				await this.refresh();
 			} catch (e) {
-				console.error(e);
-				new Notice("MapMark: failed to create map (see console)");
+				// ensureMapDataStub uses vault.create, which throws if the file
+				// already exists — e.g. it synced in between render and click. That
+				// is the safe outcome: don't clobber it, just load whatever's there.
+				console.warn("MapMark: create stub skipped — file already present", e);
 			}
+			await this.refresh(true);
 		};
 	}
 

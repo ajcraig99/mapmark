@@ -1,6 +1,7 @@
 import * as L from "leaflet";
 import { App, Notice, TFile, normalizePath, setIcon } from "obsidian";
 import type {
+	Bounds,
 	CodeBlockOptions,
 	LatLng,
 	MapData,
@@ -9,7 +10,7 @@ import type {
 } from "../types";
 import { toPng } from "html-to-image";
 import { populateProviderSelect, resolveProvider, type ResolvedProvider } from "../tileProviders";
-import { writeMapData, debounceSave, type DebouncedSave } from "../data/MapData";
+import { writeMapData, debounceSave, mapFingerprint, type DebouncedSave } from "../data/MapData";
 import { DrawTools } from "./DrawTools";
 import { StylePanel } from "./StylePanel";
 import { createTextMarker, updateTextMarker } from "./TextOverlay";
@@ -78,7 +79,7 @@ export class MapView {
 		this.onSnapshotChange = opts.onSnapshotChange;
 
 		this.save = debounceSave(async () => {
-			const fingerprint = JSON.stringify(this.data);
+			const fingerprint = mapFingerprint(this.data);
 			await writeMapData(this.app, this.options.source, this.data);
 			this.onPersisted?.(fingerprint);
 		}, 500);
@@ -102,7 +103,9 @@ export class MapView {
 		const initialOverlay = this.options.overlay || this.data.view?.overlay || "";
 		const isFresh = !this.data.view?.center && this.data.shapes.length === 0;
 		const initialCenter: LatLng = this.data.view?.center ?? (isFresh ? FALLBACK_CENTER : [0, 0]);
-		const initialZoom = this.options.defaultZoom ?? this.data.view?.zoom ?? (isFresh ? FALLBACK_ZOOM : this.settings.defaultZoom);
+		// A saved view's zoom wins over the block's `defaultZoom`: the latter is a
+		// fallback for maps that have never had a view saved, not an override.
+		const initialZoom = this.data.view?.zoom ?? this.options.defaultZoom ?? (isFresh ? FALLBACK_ZOOM : this.settings.defaultZoom);
 
 		this.map = L.map(this.mapEl, {
 			center: initialCenter as L.LatLngExpression,
@@ -221,7 +224,7 @@ export class MapView {
 				await this.app.vault.createBinary(path, buf);
 			}
 			this.data.snapshotPath = path;
-			const fingerprint = JSON.stringify(this.data);
+			const fingerprint = mapFingerprint(this.data);
 			await writeMapData(this.app, this.options.source, this.data);
 			this.onPersisted?.(fingerprint);
 			new Notice("MapMark: snapshot saved");
@@ -255,11 +258,24 @@ export class MapView {
 		this.lockBtn?.toggleClass("mapmark-lock-on", locked);
 	}
 
-	destroy() {
-		// Drop any pending debounced write. Otherwise an in-flight save can
-		// land after a refresh triggered by an external edit and overwrite
-		// the newer file content with our stale in-memory state.
+	/** Persist any pending edit immediately. No-op when nothing is scheduled. */
+	async flushPendingSave() {
+		await this.save.flush();
+	}
+
+	/** Drop any pending edit without writing it (used when the source file was
+	 *  deleted — flushing would resurrect it). */
+	cancelPendingSave() {
 		this.save.cancel();
+	}
+
+	destroy(flushPending = false) {
+		// On user-initiated teardown (note close, mode switch) flush so an edit
+		// inside the debounce window isn't lost. On a refresh driven by an
+		// external change the caller flushes beforehand and passes false here, so
+		// a stale in-memory write can't clobber newer file content.
+		if (flushPending) void this.save.flush();
+		else this.save.cancel();
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = null;
 		try { this.map.remove(); } catch { /* ignore */ }
@@ -282,8 +298,8 @@ export class MapView {
 	private applyProvider(id: string) {
 		let resolved = resolveProvider(id, this.settings);
 		let effectiveId = id;
+		const fellBack = !resolved;
 		if (!resolved) {
-			new Notice(`MapMark: provider "${id}" no longer exists — falling back to default`);
 			effectiveId = this.settings.defaultProvider;
 			resolved = resolveProvider(effectiveId, this.settings);
 			if (!resolved) return;
@@ -293,12 +309,24 @@ export class MapView {
 			this.tileLayer.off();
 			this.tileLayer.remove();
 		}
+		// Recreating the base layer clears stale tile-error state: a past transient
+		// failure (network blip, an unkeyed provider the user has since switched
+		// away from) must not keep blocking snapshots forever.
+		this.erroredProviders.clear();
 		this.loadingCount = 0;
 		this.updateLoadingIndicator();
 		this.tileLayer = makeTileLayer(resolved);
 		this.bindTileLoadingEvents(this.tileLayer, resolved.name);
 		this.tileLayer.addTo(this.map);
-		this.updateBanner(resolved.missingApiKey ? `Tile provider "${resolved.name}" needs an API key.` : null);
+		// Use the in-map banner (not a Notice) so a vault full of maps referencing
+		// a removed provider doesn't stack a Notice per block on every note open.
+		this.updateBanner(
+			resolved.missingApiKey
+				? `Tile provider "${resolved.name}" needs an API key.`
+				: fellBack
+					? `Map provider "${id}" is unavailable — using "${resolved.name}".`
+					: null,
+		);
 	}
 
 	private applyOverlay(id: string) {
@@ -322,6 +350,8 @@ export class MapView {
 		const settle = () => {
 			this.loadingCount = Math.max(0, this.loadingCount - 1);
 			this.updateLoadingIndicator();
+			// Tiles loaded successfully → any earlier transient error has recovered.
+			this.erroredProviders.delete(providerName);
 		};
 		layer.on("load", settle);
 		// `load` does not always fire when every tile errors; safety-net via `tileerror`.
@@ -456,6 +486,10 @@ export class MapView {
 		if (!layer) return;
 		this.layers.set(shape.id, layer);
 		layer.addTo(this.map);
+		// Text shapes render their content directly; every other shape type can
+		// carry a label, so honour it for all of them (the style panel exposes the
+		// Label row regardless of type).
+		if (shape.label && shape.type !== "text") bindLabelTooltip(layer, shape.label);
 		this.bindShapeInteractions(shape, layer);
 	}
 
@@ -463,9 +497,7 @@ export class MapView {
 		const style = pathStyle(shape.style);
 		switch (shape.type) {
 			case "marker": {
-				const m = L.marker(shape.position as L.LatLngExpression);
-				if (shape.label) m.bindTooltip(shape.label);
-				return m;
+				return L.marker(shape.position as L.LatLngExpression, shape.icon ? { icon: makeLucideIcon(shape.icon) } : undefined);
 			}
 			case "line":
 				return L.polyline(shape.points as L.LatLngExpression[], style);
@@ -609,10 +641,16 @@ export class MapView {
 				break;
 			}
 			case "rectangle": {
-				const corners: LatLng[] = [shape.bounds[0], shape.bounds[1]];
+				// Track the two dragged corners by handle index, independent of the
+				// normalized [sw, ne] we store. Writing dragged corners straight into
+				// shape.bounds[idx] would let a corner cross over its opposite and
+				// break the [sw, ne] invariant, so derive the stored bounds from the
+				// raw corners each move instead.
+				const corners: [LatLng, LatLng] = [shape.bounds[0], shape.bounds[1]];
 				corners.forEach((pt, idx) => {
 					const handle = this.makeVertexHandle(pt, (newPt) => {
-						shape.bounds[idx] = newPt;
+						corners[idx] = newPt;
+						shape.bounds = normalizeBounds(corners[0], corners[1]);
 						this.refreshShapeGeometry(shape);
 						this.save();
 					});
@@ -621,14 +659,18 @@ export class MapView {
 				break;
 			}
 			case "circle": {
+				let radiusHandle: L.Marker | null = null;
 				const centerHandle = this.makeVertexHandle(shape.center, (newPt) => {
 					shape.center = newPt;
 					this.refreshShapeGeometry(shape);
+					// Keep the radius handle pinned to the edge as the centre moves —
+					// otherwise it's left floating at its old position.
+					radiusHandle?.setLatLng(computeRadiusHandlePoint(shape.center, shape.radius) as L.LatLngExpression);
 					this.save();
 				});
 				this.editHandles.push(centerHandle);
 				const radiusPoint = computeRadiusHandlePoint(shape.center, shape.radius);
-				const radiusHandle = this.makeVertexHandle(radiusPoint, (newPt) => {
+				radiusHandle = this.makeVertexHandle(radiusPoint, (newPt) => {
 					const layer = this.layers.get(shape.id) as L.Circle;
 					const c = L.latLng(shape.center as L.LatLngExpression);
 					const r = c.distanceTo(L.latLng(newPt as L.LatLngExpression));
@@ -688,8 +730,14 @@ export class MapView {
 		if ("setStyle" in layer) (layer as L.Path).setStyle({ ...style, dashArray: this.selectedId === shape.id ? "4 4" : "" });
 		if (shape.type === "text") updateTextMarker(layer as L.Marker, shape);
 		if (shape.type === "marker") {
-			(layer as L.Marker).unbindTooltip();
-			if (shape.label) (layer as L.Marker).bindTooltip(shape.label);
+			// setIcon (not a layer rebuild) keeps the same marker instance, so the
+			// active drag/dragend wiring from spawnEditHandles survives an icon edit.
+			(layer as L.Marker).setIcon(shape.icon ? makeLucideIcon(shape.icon) : new L.Icon.Default());
+		}
+		// Re-bind the label tooltip for every type except text (rendered inline).
+		if (shape.type !== "text") {
+			(layer as L.Layer & { unbindTooltip(): void }).unbindTooltip();
+			if (shape.label) bindLabelTooltip(layer, shape.label);
 		}
 		this.save();
 	}
@@ -757,7 +805,13 @@ export async function snapshotPathFor(
 	const sourceDir = slash > 0 ? sourcePath.slice(0, slash) : "";
 	const fileName = slash >= 0 ? sourcePath.slice(slash + 1) : sourcePath;
 	const baseName = fileName.replace(/\.json$/i, "");
-	const snapshotName = `${baseName}.snapshot.png`;
+	// In a shared custom folder two maps with the same filename in different
+	// source folders would otherwise write to the same PNG. Disambiguate with a
+	// short hash of the source directory. (Other modes write next to the source
+	// or into the attachment folder, so the bare name is already unique there.)
+	const snapshotName = settings.snapshotLocation === "custom" && sourceDir
+		? `${baseName}.${shortHash(sourceDir)}.snapshot.png`
+		: `${baseName}.snapshot.png`;
 
 	let folder: string;
 	if (settings.snapshotLocation === "attachment") {
@@ -789,6 +843,12 @@ async function resolveAttachmentFolder(app: App, sourcePath: string, fileName: s
 	const sample = await app.fileManager.getAvailablePathForAttachment(probeName, sourcePath);
 	const idx = sample.lastIndexOf("/");
 	return idx > 0 ? sample.slice(0, idx) : "";
+}
+
+function shortHash(s: string): string {
+	let h = 0;
+	for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+	return (h >>> 0).toString(36);
 }
 
 function dataUrlToBytes(dataUrl: string): Uint8Array {
@@ -835,6 +895,40 @@ function extendBounds(bounds: L.LatLngBounds, shape: Shape) {
 function computeRadiusHandlePoint(center: LatLng, radiusMetres: number): LatLng {
 	const c = L.latLng(center as L.LatLngExpression);
 	const earth = 6378137;
-	const dLng = (radiusMetres / (earth * Math.cos((c.lat * Math.PI) / 180))) * (180 / Math.PI);
+	// Clamp latitude away from the poles: cos(±90°) is 0, which would make dLng
+	// Infinity and send the handle off the map.
+	const lat = Math.max(-85, Math.min(85, c.lat));
+	const dLng = (radiusMetres / (earth * Math.cos((lat * Math.PI) / 180))) * (180 / Math.PI);
 	return [c.lat, c.lng + dLng];
+}
+
+// Build a tooltip from a DOM node carrying the label as textContent. Leaflet
+// renders a *string* tooltip via innerHTML, so passing a raw label (sidecar
+// data, which can arrive from shared/synced vaults) would be an HTML-injection
+// vector; a textContent node is inert.
+function bindLabelTooltip(layer: L.Layer, label: string) {
+	const tip = document.createElement("span");
+	tip.textContent = label;
+	(layer as L.Layer & { bindTooltip(content: HTMLElement): void }).bindTooltip(tip);
+}
+
+// Render a marker as a Lucide-icon div so the style panel's "Icon" field
+// actually shows something.
+function makeLucideIcon(name: string): L.DivIcon {
+	const el = document.createElement("div");
+	el.className = "mapmark-marker-icon";
+	setIcon(el, name);
+	return L.divIcon({
+		html: el,
+		className: "mapmark-marker-divicon",
+		iconSize: [24, 24],
+		iconAnchor: [12, 24],
+	});
+}
+
+function normalizeBounds(a: LatLng, b: LatLng): Bounds {
+	return [
+		[Math.min(a[0], b[0]), Math.min(a[1], b[1])],
+		[Math.max(a[0], b[0]), Math.max(a[1], b[1])],
+	];
 }

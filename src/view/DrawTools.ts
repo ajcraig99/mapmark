@@ -13,6 +13,7 @@ import type {
 	TextShape,
 } from "../types";
 import { newId } from "../utils/id";
+import { dedupeConsecutive } from "../utils/geometry";
 import { FreehandHandler } from "./FreehandDraw";
 
 export type ToolId =
@@ -169,12 +170,15 @@ export class DrawTools {
 		};
 
 		const commit = () => {
-			if (points.length < 2) return cancel();
+			// Leaflet fires two `click`s before `dblclick`, so a double-click commit
+			// leaves a duplicated trailing vertex. Drop consecutive coincident points.
+			const pts = dedupeConsecutive(points);
+			if (pts.length < 2) return cancel();
 			if (kind === "line") {
-				const shape: LineShape = { id: newId("l"), type: "line", points: points.slice(), createdAt: Date.now() };
+				const shape: LineShape = { id: newId("l"), type: "line", points: pts, createdAt: Date.now() };
 				this.opts.onShape(shape);
 			} else {
-				const shape: PolygonShape = { id: newId("p"), type: "polygon", points: points.slice(), createdAt: Date.now() };
+				const shape: PolygonShape = { id: newId("p"), type: "polygon", points: pts, createdAt: Date.now() };
 				this.opts.onShape(shape);
 			}
 			cleanup();
@@ -186,16 +190,21 @@ export class DrawTools {
 			this.setTool("select");
 		};
 
+		// Bind keydown to the (focusable) map container, not `document`: a
+		// document-wide listener commits/cancels on Enter/Escape typed anywhere
+		// (address search, another note, a modal) and only sees the main window's
+		// document, so it never fires for a map in a pop-out window.
+		const keyTarget = this.opts.map.getContainer();
 		const cleanup = () => {
 			preview.remove();
 			this.opts.map.off("click", click);
 			this.opts.map.off("dblclick", dblclick);
-			document.removeEventListener("keydown", keydown);
+			keyTarget.removeEventListener("keydown", keydown);
 		};
 
 		this.opts.map.on("click", click);
 		this.opts.map.on("dblclick", dblclick);
-		document.addEventListener("keydown", keydown);
+		keyTarget.addEventListener("keydown", keydown);
 		this.addCleanup(cleanup);
 	}
 
@@ -206,6 +215,8 @@ export class DrawTools {
 		let preview: L.Rectangle | null = null;
 
 		const onDown = (e: L.LeafletMouseEvent) => {
+			// Clear a ghost preview from a prior stroke whose mouseup landed off-map.
+			preview?.remove();
 			start = [e.latlng.lat, e.latlng.lng];
 			preview = L.rectangle(L.latLngBounds(e.latlng, e.latlng), { color: "#3388ff", weight: 2, dashArray: "4 4" }).addTo(this.opts.map);
 		};
@@ -243,6 +254,8 @@ export class DrawTools {
 		let preview: L.Circle | null = null;
 
 		const onDown = (e: L.LeafletMouseEvent) => {
+			// Clear a ghost preview from a prior stroke whose mouseup landed off-map.
+			preview?.remove();
 			center = e.latlng;
 			preview = L.circle(center, { radius: 1, color: "#3388ff", weight: 2, dashArray: "4 4" }).addTo(this.opts.map);
 		};

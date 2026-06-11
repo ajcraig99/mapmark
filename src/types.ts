@@ -16,7 +16,6 @@ export interface BaseShape {
 	label?: string;
 	notePath?: string;
 	createdAt: number;
-	groupId?: string;
 }
 
 export type ShapeType =
@@ -162,7 +161,3 @@ export const DEFAULT_SETTINGS: MapMarkSettings = {
 	geocoder: "nominatim",
 	mapboxApiKey: "",
 };
-
-export function emptyMapData(): MapData {
-	return { schemaVersion: 1, shapes: [] };
-}

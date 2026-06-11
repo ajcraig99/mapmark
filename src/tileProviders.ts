@@ -150,12 +150,6 @@ export function resolveProvider(id: string, settings: MapMarkSettings): Resolved
 	return null;
 }
 
-export function listProviders(settings: MapMarkSettings): Array<{ id: string; name: string }> {
-	const out: Array<{ id: string; name: string }> = BUILTIN_PROVIDERS.map((p) => ({ id: p.id, name: p.name }));
-	for (const c of settings.customProviders) out.push({ id: c.id, name: c.name });
-	return out;
-}
-
 export function populateProviderSelect(
 	selectEl: HTMLSelectElement,
 	settings: MapMarkSettings,
@@ -186,5 +180,14 @@ export function populateProviderSelect(
 }
 
 export function makeCustomProvider(): CustomProvider {
-	return { id: "custom-" + Date.now().toString(36), name: "New provider", url: "", attribution: "", maxZoom: 19, apiKey: "" };
+	// Random suffix as well as the timestamp: Date.now() alone collides when "Add"
+	// is double-clicked within the same millisecond, producing two same-id rows.
+	const id = "custom-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7);
+	return { id, name: "New provider", url: "", attribution: "", maxZoom: 19, apiKey: "" };
+}
+
+/** True if `id` collides with a built-in provider id or another custom one. */
+export function isDuplicateProviderId(id: string, settings: MapMarkSettings, self: CustomProvider): boolean {
+	if (BUILTIN_PROVIDERS.some((p) => p.id === id)) return true;
+	return settings.customProviders.some((p) => p !== self && p.id === id);
 }

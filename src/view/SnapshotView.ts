@@ -1,7 +1,7 @@
 import type { App } from "obsidian";
 import { setIcon, Notice, TFile } from "obsidian";
 import type { MapData } from "../types";
-import { writeMapData } from "../data/MapData";
+import { writeMapData, mapFingerprint } from "../data/MapData";
 
 export interface SnapshotViewOptions {
 	app: App;
@@ -72,7 +72,7 @@ export class SnapshotView {
 					await this.opts.app.fileManager.trashFile(file);
 				}
 			}
-			const fingerprint = JSON.stringify(this.opts.data);
+			const fingerprint = mapFingerprint(this.opts.data);
 			await writeMapData(this.opts.app, this.opts.options.source, this.opts.data);
 			this.opts.onPersisted?.(fingerprint);
 			this.opts.onModeChange();

@@ -359,6 +359,27 @@
 	box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.3);
 }
 
+/* Custom (Lucide) marker icon */
+.mapmark-marker-divicon {
+	background: transparent;
+	border: none;
+}
+
+.mapmark-marker-icon {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	color: var(--interactive-accent);
+	filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+}
+
+.mapmark-marker-icon .svg-icon {
+	width: 24px;
+	height: 24px;
+}
+
 /* Text overlay (label) */
 .mapmark-text-divicon {
 	background: transparent;

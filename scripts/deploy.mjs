@@ -14,8 +14,12 @@ if (!vault) {
 	process.exit(1);
 }
 
-// Accept either a vault root or a plugin folder; auto-extend to the plugin folder.
-const target = (await isDir(join(vault, ".obsidian", "plugins", "mapmark")))
+// Accept either a vault root or a plugin folder; auto-extend to the plugin
+// folder. Treat any vault with a `.obsidian` config dir as a vault root and
+// target (creating if needed) `.obsidian/plugins/mapmark` — otherwise a first
+// deploy to a fresh vault would dump main.js/manifest.json/styles.css into the
+// vault root, where Obsidian won't load them.
+const target = (await isDir(join(vault, ".obsidian")))
 	? join(vault, ".obsidian", "plugins", "mapmark")
 	: vault;
 

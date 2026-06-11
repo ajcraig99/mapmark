@@ -1,6 +1,6 @@
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type MapMarkPlugin from "./main";
-import { makeCustomProvider, populateProviderSelect } from "./tileProviders";
+import { isDuplicateProviderId, makeCustomProvider, populateProviderSelect } from "./tileProviders";
 import type { CustomProvider, GeocoderProvider, MapMarkSettings, SidecarLocation } from "./types";
 
 export class MapMarkSettingTab extends PluginSettingTab {
@@ -34,7 +34,9 @@ export class MapMarkSettingTab extends PluginSettingTab {
 				t.onChange(async (v) => {
 					const n = Number(v);
 					if (Number.isFinite(n)) {
-						this.plugin.settings.defaultZoom = n;
+						// Clamp to Leaflet's usable zoom range so a stray value can't
+						// drop the map to an unusable level.
+						this.plugin.settings.defaultZoom = Math.max(0, Math.min(22, Math.round(n)));
 						await this.plugin.saveSettings();
 					}
 				});
@@ -184,10 +186,14 @@ export class MapMarkSettingTab extends PluginSettingTab {
 		const wrap = parent.createDiv({ cls: "mapmark-custom-provider" });
 		new Setting(wrap)
 			.setName("ID")
+			.setDesc("Must be unique. A built-in provider's id resolves first, so a clashing custom id is unreachable.")
 			.addText((t) => {
 				t.setValue(provider.id);
 				t.onChange(async (v) => {
 					provider.id = v.trim();
+					if (provider.id && isDuplicateProviderId(provider.id, this.plugin.settings, provider)) {
+						new Notice(`MapMark: provider id "${provider.id}" is already in use — this provider will be unreachable until you change it.`);
+					}
 					await this.plugin.saveSettings();
 				});
 			});

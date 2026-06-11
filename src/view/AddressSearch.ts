@@ -120,14 +120,18 @@ export class AddressSearch {
 		const query = this.input.value.trim();
 		if (!query) return;
 		this.inFlight?.abort();
-		this.inFlight = new AbortController();
+		// Capture the controller locally so a second submit's cleanup can't clobber
+		// the first's state (and vice versa) — only the still-current request tears
+		// down the loading indicator and clears inFlight.
+		const controller = new AbortController();
+		this.inFlight = controller;
 		this.container.addClass("is-loading");
 		try {
 			const settings = this.opts.getSettings();
 			const useMapbox = settings.geocoder === "mapbox" && settings.mapboxApiKey.trim().length > 0;
 			const hit = useMapbox
-				? await geocodeMapbox(query, settings.mapboxApiKey.trim(), this.inFlight.signal)
-				: await geocodeNominatim(query, this.inFlight.signal);
+				? await geocodeMapbox(query, settings.mapboxApiKey.trim(), controller.signal)
+				: await geocodeNominatim(query, controller.signal);
 			if (!hit) {
 				new Notice(`MapMark: no results for "${query}"`);
 				return;
@@ -148,26 +152,52 @@ export class AddressSearch {
 			console.error("MapMark address search failed:", err);
 			new Notice("MapMark: address search failed (see console)");
 		} finally {
-			this.container.removeClass("is-loading");
-			this.inFlight = null;
+			if (this.inFlight === controller) {
+				this.container.removeClass("is-loading");
+				this.inFlight = null;
+			}
 		}
 	}
 }
 
+const FETCH_TIMEOUT_MS = 8000;
+
+// Combine the caller's abort signal with a per-request timeout so a hung
+// response can't leave the search spinning forever.
+function timeoutSignal(signal: AbortSignal): AbortSignal {
+	return AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]);
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+	return new Promise((resolve, reject) => {
+		if (signal.aborted) return reject(new DOMException("Aborted", "AbortError"));
+		const t = setTimeout(resolve, ms);
+		signal.addEventListener("abort", () => { clearTimeout(t); reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+	});
+}
+
 async function geocodeNominatim(query: string, signal: AbortSignal): Promise<GeoHit | null> {
 	const candidates = buildNominatimFallbacks(query);
-	for (const q of candidates) {
+	for (let i = 0; i < candidates.length; i++) {
+		// Nominatim's usage policy caps requests at 1/s; space the fallback
+		// queries out so a multi-candidate search stays within it.
+		if (i > 0) await delay(1100, signal);
+		const q = candidates[i];
 		const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`;
-		const res = await fetch(url, { signal });
+		const res = await fetch(url, { signal: timeoutSignal(signal) });
 		if (!res.ok) throw new Error(`Nominatim HTTP ${res.status}`);
 		const items = (await res.json()) as NominatimResult[];
 		if (items.length > 0) {
 			const r = items[0];
+			const lat = parseFloat(r.lat);
+			const lon = parseFloat(r.lon);
+			// Guard against a malformed response producing flyTo([NaN, NaN]).
+			if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
 			const bb = r.boundingbox.map(parseFloat);
 			return {
 				displayName: r.display_name,
-				lat: parseFloat(r.lat),
-				lon: parseFloat(r.lon),
+				lat,
+				lon,
 				bbox: bb.every(Number.isFinite) ? (bb as [number, number, number, number]) : undefined,
 				approximate: q !== query,
 			};
@@ -180,12 +210,13 @@ async function geocodeMapbox(query: string, token: string, signal: AbortSignal):
 	const url =
 		`https://api.mapbox.com/search/geocode/v6/forward?q=${encodeURIComponent(query)}` +
 		`&limit=1&access_token=${encodeURIComponent(token)}`;
-	const res = await fetch(url, { signal });
+	const res = await fetch(url, { signal: timeoutSignal(signal) });
 	if (!res.ok) throw new Error(`Mapbox HTTP ${res.status}`);
 	const data = (await res.json()) as MapboxResponse;
 	if (!data.features?.length) return null;
 	const f = data.features[0];
 	const [lon, lat] = f.geometry.coordinates;
+	if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
 	let bbox: GeoHit["bbox"];
 	if (f.properties.bbox) {
 		// Mapbox: [west, south, east, north] → our [south, north, west, east]
